@@ -1,4 +1,8 @@
+import libc
+import std:arena
 import std:io
+import std:net
+import std:poll
 import http
 import route
 import server
@@ -14,6 +18,21 @@ pub struct App
     guards Vec<fun(&Request) Response>
 end
 
+/*
+ * Flat connection slot indexed directly by socket `fd` (O(1) lookup).
+ * Idle keep-alive connections hold no read buffer (`read_buf == null`);
+ * a per-connection buffer is only allocated if a request arrives fragmented.
+ */
+struct ConnSlot
+    active bool
+    read_buf *char
+    read_len int64
+    write_buf *char
+    write_len int64
+    write_off int64
+    keep_alive bool
+end
+
 pub fun new() App
     return App(vec:new<Route>(), vec:new<fun(&Request) Response>())
 end
@@ -23,7 +42,7 @@ pub fun guard(mut app App, fn fun(&Request) Response) App
 
     vec:push<fun(&Request) Response>(mut gs, fn)
     app.guards = gs
-    
+
     return app
 end
 
@@ -52,33 +71,43 @@ pub fun delete(mut app App, pattern string, handler fun(&Request) Response) App
     return add_route(mut app, "DELETE", pattern, handler)
 end
 
-pub fun listen(mut app App, host string, port int64) Result<int64>
-    let srv_r Result<Server> = server:init(host, port)
-
-    if !srv_r.ok then
-        return result:err<int64>(1, srv_r.err)
+fun ensure_slot(mut slots Vec<ConnSlot>, fd int64)
+    while slots.len <= fd do
+        vec:push<ConnSlot>(mut slots, ConnSlot(false, null, 0, null, 0, 0, false))
     end
+end
 
-    let srv Server = srv_r.val
-    io:println("sappo listening on http://|srv.host|:|srv.port|")
-
-    while true do
-        let req_r Result<Request> = srv:next()
-
-        if !req_r.ok then
-            io:eprintln("request error: |req_r.err|")
-            continue
+fun close_slot(&poller Poller, fd int64, mut slot ConnSlot)
+    if slot.active then
+        poller:remove(fd)
+        net:close_fd(fd)
+        slot.active = false
+    end
+    if slot.read_buf != null then
+        unsafe
+            free(slot.read_buf as *void)
         end
+        slot.read_buf = null
+    end
+    slot.read_len = 0
+    if slot.write_buf != null then
+        unsafe
+            free(slot.write_buf as *void)
+        end
+        slot.write_buf = null
+    end
+    slot.write_len = 0
+    slot.write_off = 0
+    slot.keep_alive = false
+end
 
-    let req Request = req_r.val
+fun dispatch_request(&app App, mut req Request) Response
     let out Response = http:pass()
 
     let guards Vec<fun(&Request) Response> = app.guards
     for g in 0..guards.len do
-
         let gfn fun(&Request) Response = vec:get<fun(&Request) Response>(&guards, g)
         let gr Response = gfn(&req)
-
         if !gr.is_pass then
             out = gr
             break
@@ -87,10 +116,8 @@ pub fun listen(mut app App, host string, port int64) Result<int64>
 
     if out.is_pass then
         let routes Vec<Route> = app.routes
-
         for i in 0..routes.len do
             let rt Route = vec:get<Route>(&routes, i)
-
             if route:match_and_fill(mut req, rt.method, rt.pattern) then
                 let h fun(&Request) Response = rt.handler
                 out = h(&req)
@@ -104,12 +131,249 @@ pub fun listen(mut app App, host string, port int64) Result<int64>
         out = nf:status(404)
     end
 
-    let sr Result<int64> = http:send_response(&req, out)
-    if !sr.ok then
-        io:eprintln("send error: |sr.err|")
+    return out
+end
+
+pub fun listen(mut app App, host string, port int64) Result<int64>
+    let srv_r Result<Server> = server:init(host, port)
+
+    if !srv_r.ok then
+        return result:err<int64>(1, srv_r.err)
     end
 
-    req:close()
+    let srv Server = srv_r.val
+    let ln TcpListener = srv.listener
+    net:set_nonblocking(ln.fd, true)
+
+    let pol_r Result<Poller> = poll:new()
+    if !pol_r.ok then
+        srv:close()
+        return result:err<int64>(1, pol_r.err)
+    end
+
+    let poller Poller = pol_r.val
+    poller:add(ln.fd, true, false)
+
+    let slots Vec<ConnSlot> = vec:new<ConnSlot>()
+    let events Vec<PollEvent> = vec:new<PollEvent>()
+    let scratch_arr [8192]char
+    let resp_arr [8192]char
+    let scratch *char = null
+    let resp_stack *char = null
+    unsafe
+        scratch = &scratch_arr[0]
+        resp_stack = &resp_arr[0]
+    end
+
+    io:println("sappo listening on http://|srv.host|:|srv.port| (kqueue/epoll + keep-alive)")
+
+    while true do
+        let ready int64 = poller:wait(mut events, 1000)
+        if ready < 0 then
+            continue
+        end
+
+        for ei in 0..ready do
+            let ev PollEvent = vec:get<PollEvent>(&events, ei)
+
+            if ev.fd == ln.fd then
+                while true do
+                    let cfd int64 = net:accept_fd_nb(&ln)
+                    if cfd < 0 then
+                        break
+                    end
+                    net:set_nonblocking(cfd, true)
+                    ensure_slot(mut slots, cfd)
+                    vec:set<ConnSlot>(mut slots, cfd, ConnSlot(true, null, 0, null, 0, 0, true))
+                    poller:add(cfd, true, false)
+                end
+                continue
+            end
+
+            let fd int64 = ev.fd
+            if fd < 0 ||
+               fd >= slots.len then
+                continue
+            end
+            let slot ConnSlot = vec:get<ConnSlot>(&slots, fd)
+            if !slot.active then
+                continue
+            end
+
+            if ev.closed &&
+               !ev.readable &&
+               !ev.writable then
+                close_slot(&poller, fd, mut slot)
+                vec:set<ConnSlot>(mut slots, fd, slot)
+                continue
+            end
+
+            if ev.writable &&
+               slot.write_buf != null then
+                let rem int64 = slot.write_len - slot.write_off
+                unsafe
+                    let wb *char = slot.write_buf
+                    let sent int64 = net:send_buf_nb(fd, &wb[slot.write_off], rem)
+                    if sent == -2 then
+                        continue
+                    end
+                    if sent < 0 then
+                        close_slot(&poller, fd, mut slot)
+                        vec:set<ConnSlot>(mut slots, fd, slot)
+                        continue
+                    end
+                    slot.write_off += sent
+                    if slot.write_off >= slot.write_len then
+                        free(slot.write_buf as *void)
+                        slot.write_buf = null
+                        slot.write_len = 0
+                        slot.write_off = 0
+                        if slot.keep_alive then
+                            slot.read_len = 0
+                            poller:modify(fd, true, false)
+                        else
+                            close_slot(&poller, fd, mut slot)
+                        end
+                    end
+                end
+                vec:set<ConnSlot>(mut slots, fd, slot)
+                continue
+            end
+
+            if ev.readable then
+                unsafe
+                    let rb *char = scratch
+                    let n int64 = 0
+                    let total_len int64 = 0
+                    let using_slot_buf bool = slot.read_buf != null
+
+                    if using_slot_buf then
+                        let space int64 = 8191 - slot.read_len
+                        if space <= 0 then
+                            close_slot(&poller, fd, mut slot)
+                            vec:set<ConnSlot>(mut slots, fd, slot)
+                            continue
+                        end
+                        rb = slot.read_buf
+                        n = net:recv_buf_nb(fd, &rb[slot.read_len], space)
+                        if n == -2 then
+                            continue
+                        end
+                        if n <= 0 then
+                            close_slot(&poller, fd, mut slot)
+                            vec:set<ConnSlot>(mut slots, fd, slot)
+                            continue
+                        end
+                        slot.read_len += n
+                        total_len = slot.read_len
+                    else
+                        n = net:recv_buf_nb(fd, scratch, 8191)
+                        if n == -2 then
+                            continue
+                        end
+                        if n <= 0 then
+                            close_slot(&poller, fd, mut slot)
+                            vec:set<ConnSlot>(mut slots, fd, slot)
+                            continue
+                        end
+                        rb = scratch
+                        total_len = n
+                    end
+
+                    rb[total_len] = 0 as char
+                    let raw string = rb as string
+
+                    let req_r Result<Request> = http:parse_request_fast(raw)
+                    if !req_r.ok then
+                        close_slot(&poller, fd, mut slot)
+                        vec:set<ConnSlot>(mut slots, fd, slot)
+                        continue
+                    end
+
+                    let req Request = req_r.val
+                    if req.incomplete then
+                        req:close()
+                        if !using_slot_buf then
+                            let sb_raw *void = malloc(8192)
+                            if sb_raw == null then
+                                close_slot(&poller, fd, mut slot)
+                                vec:set<ConnSlot>(mut slots, fd, slot)
+                                continue
+                            end
+                            memcpy(sb_raw, scratch as *void, total_len + 1)
+                            slot.read_buf = sb_raw as *char
+                            slot.read_len = total_len
+                        end
+                        vec:set<ConnSlot>(mut slots, fd, slot)
+                        continue
+                    end
+
+                    let keep_alive bool = req.keep_alive
+                    let out Response = dispatch_request(&app, mut req)
+                    req:close()
+
+                    if using_slot_buf then
+                        free(slot.read_buf as *void)
+                        slot.read_buf = null
+                        slot.read_len = 0
+                    end
+
+                    let resp_ptr *char = resp_stack
+                    let resp_len int64 = http:pack_response_into(out, keep_alive, resp_stack, 8192)
+                    let heap_resp *void = null
+                    if resp_len < 0 then
+                        let big_cap int64 = 128 + out.content_type.len + out.body.len
+                        heap_resp = malloc(big_cap)
+                        if heap_resp == null then
+                            close_slot(&poller, fd, mut slot)
+                            vec:set<ConnSlot>(mut slots, fd, slot)
+                            continue
+                        end
+                        resp_ptr = heap_resp as *char
+                        resp_len = http:pack_response_into(out, keep_alive, resp_ptr, big_cap)
+                    end
+
+                    let sent int64 = net:send_buf_nb(fd, resp_ptr, resp_len)
+                    if sent == -2 then
+                        sent = 0
+                    end
+                    if sent < 0 then
+                        if heap_resp != null then
+                            free(heap_resp)
+                        end
+                        close_slot(&poller, fd, mut slot)
+                        vec:set<ConnSlot>(mut slots, fd, slot)
+                        continue
+                    end
+
+                    if sent >= resp_len then
+                        if heap_resp != null then
+                            free(heap_resp)
+                        end
+                        if !keep_alive then
+                            close_slot(&poller, fd, mut slot)
+                        end
+                    else
+                        let rem int64 = resp_len - sent
+                        let wb_raw *void = malloc(rem)
+                        if wb_raw == null then
+                            close_slot(&poller, fd, mut slot)
+                        else
+                            memcpy(wb_raw, (&resp_ptr[sent]) as *void, rem)
+                            slot.write_buf = wb_raw as *char
+                            slot.write_len = rem
+                            slot.write_off = 0
+                            slot.keep_alive = keep_alive
+                            poller:modify(fd, false, true)
+                        end
+                        if heap_resp != null then
+                            free(heap_resp)
+                        end
+                    end
+                end
+                vec:set<ConnSlot>(mut slots, fd, slot)
+            end
+        end
     end
 
     srv:close()

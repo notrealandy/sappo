@@ -1,14 +1,13 @@
+import std:arena
 import std:net
 import http
 
-@must_close
 pub struct Server
     listener TcpListener
     host string
     port int64
 end
 
-@borrowed
 pub fun invalid_server() Server
     return Server(net:invalid_listener(), "", 0)
 end
@@ -23,7 +22,7 @@ pub fun init(host string, port int64) Result<Server>
     return result:ok<Server>(Server(r.val, host, port))
 end
 
-pub fun next(&srv Server) Result<Request>
+pub fun next(&srv Server, mut a Arena) Result<Request>
     let ln TcpListener = srv.listener
     let conn_r Result<TcpStream> = ln:accept()
 
@@ -32,11 +31,16 @@ pub fun next(&srv Server) Result<Request>
     end
 
     let stream TcpStream = conn_r.val
-    let raw_r Result<string> = stream:recv(8192)
+    let raw_r Result<string> = stream:recv_into(mut a, 8192)
 
     if !raw_r.ok then
         stream:close()
         return result:err<Request>(http:invalid_request(), raw_r.err)
+    end
+
+    if raw_r.val.len == 0 then
+        stream:close()
+        return result:err<Request>(http:invalid_request(), "eof")
     end
 
     return http:parse_request(move stream, raw_r.val)

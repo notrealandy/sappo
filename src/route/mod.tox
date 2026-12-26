@@ -1,31 +1,66 @@
-import std:map
-import std:str
 import http
 
+/*
+ * Zero-allocation segment-by-segment route matcher.
+ * Fast-paths exact static route matches before scanning segments.
+ */
 pub fun match_and_fill(mut req Request, method string, pattern string) bool
-    if req.method != method then
+    if req.method.len != method.len ||
+       req.method != method then
         return false
     end
 
-    let pat_parts Vec<string> = str:split(pattern, "/")
-    let path_parts Vec<string> = str:split(req.path, "/")
-    if pat_parts.len != path_parts.len then
-        return false
+    let path string = req.path
+    if pattern.len == path.len &&
+       pattern == path then
+        req.route_pattern = pattern
+        return true
     end
 
-    let params Map<string> = map:new<string>()
-    for i in 0..pat_parts.len do
-        let pp string = vec:get<string>(&pat_parts, i)
-        let rp string = vec:get<string>(&path_parts, i)
+    let pn int64 = pattern.len
+    let rn int64 = path.len
+    let pi int64 = 0
+    let ri int64 = 0
 
-        if pp.len > 1 && pp[0] == ':' then
-            let name string = pp[1..pp.len]
-            map:set<string>(mut params, name, rp)
-        else if pp != rp then
+    while pi <= pn &&
+          ri <= rn do
+        let pe int64 = pi
+        while pe < pn &&
+              pattern[pe] != '/' do
+            pe += 1
+        end
+        let re int64 = ri
+        while re < rn &&
+              path[re] != '/' do
+            re += 1
+        end
+
+        let is_param bool = pe - pi > 1 && pattern[pi] == ':'
+        if !is_param then
+            if pe - pi != re - ri then
+                return false
+            end
+            if pe > pi &&
+               pattern[pi..pe] != path[ri..re] then
+                return false
+            end
+        end
+
+        let p_done bool = pe >= pn
+        let r_done bool = re >= rn
+        if p_done &&
+           r_done then
+            req.route_pattern = pattern
+            return true
+        end
+        if p_done ||
+           r_done then
             return false
         end
+
+        pi = pe + 1
+        ri = re + 1
     end
 
-    req.params = params
-    return true
+    return false
 end

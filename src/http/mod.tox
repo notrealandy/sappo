@@ -1,16 +1,18 @@
+import libc
+import std:arena
 import std:net
-import std:map
 import std:str
 
-@must_close
 pub struct Request
     stream TcpStream
     method string
     path string
     query string
     body string
-    headers Map<string>
-    params Map<string>
+    headers_raw string
+    route_pattern string
+    keep_alive bool
+    incomplete bool
 end
 
 pub struct Response
@@ -20,17 +22,13 @@ pub struct Response
     is_pass bool
 end
 
-@borrowed
+pub struct ResponseBuf
+    ptr *char
+    len int64
+end
+
 pub fun invalid_request() Request
-    return Request(
-        net:invalid_stream(),
-        "",
-        "",
-        "",
-        "",
-        map:new<string>(),
-        map:new<string>()
-    )
+    return Request(net:invalid_stream(), "", "", "", "", "", "", false, false)
 end
 
 /* Response builders */
@@ -41,7 +39,7 @@ end
 pub fun text(body string) Response
     return Response(200, "text/plain; charset=utf-8", body, false)
 end
-                                                                                                                                            
+
 pub fun html(body string) Response
     return Response(200, "text/html; charset=utf-8", body, false)
 end
@@ -53,81 +51,275 @@ end
 pub fun status(mut resp Response, code int64) Response
     resp.status_code = code
     return resp
-end 
+end
 
-/* Request Helpers */
+/*
+ * Zero-copy header scanner over `req.headers_raw`.
+ * Avoids allocating a `Map<string>` or `Vec<string>` per request.
+ */
+fun find_header_value(headers_raw string, key string) Result<string>
+    let n int64 = headers_raw.len
+    let pos int64 = 0
+    while pos < n do
+        let line_end int64 = pos
+        while line_end < n &&
+              headers_raw[line_end] != '\r' &&
+              headers_raw[line_end] != '\n' do
+            line_end += 1
+        end
+
+        let colon int64 = pos
+        while colon < line_end &&
+              headers_raw[colon] != ':' do
+            colon += 1
+        end
+
+        if colon < line_end then
+            let ks int64 = pos
+            let ke int64 = colon
+            while ke > ks &&
+                  (headers_raw[ke - 1] == ' ' || headers_raw[ke - 1] == '\t') do
+                ke -= 1
+            end
+            if ke - ks == key.len &&
+               headers_raw[ks..ke] == key then
+                let vs int64 = colon + 1
+                while vs < line_end &&
+                      (headers_raw[vs] == ' ' || headers_raw[vs] == '\t') do
+                    vs += 1
+                end
+                let ve int64 = line_end
+                while ve > vs &&
+                      (headers_raw[ve - 1] == ' ' || headers_raw[ve - 1] == '\t') do
+                    ve -= 1
+                end
+                return result:ok<string>(headers_raw[vs..ve])
+            end
+        end
+
+        pos = line_end
+        if pos < n &&
+           headers_raw[pos] == '\r' then
+            pos += 1
+        end
+        if pos < n &&
+           headers_raw[pos] == '\n' then
+            pos += 1
+        end
+    end
+    return result:err<string>("", "not found")
+end
+
+/*
+ * Zero-copy route parameter extractor matching `req.route_pattern` against
+ * `req.path` without allocating slices or maps.
+ */
 pub fun param(&req Request, key string) string
-    let p Map<string> = req.params
-    return map:get_or<string>(&p, key, "")
+    let pat string = req.route_pattern
+    let path string = req.path
+    let pi int64 = 0
+    let ri int64 = 0
+    let pn int64 = pat.len
+    let rn int64 = path.len
+
+    while pi <= pn &&
+          ri <= rn do
+        let pe int64 = pi
+        while pe < pn &&
+              pat[pe] != '/' do
+            pe += 1
+        end
+        let re int64 = ri
+        while re < rn &&
+              path[re] != '/' do
+            re += 1
+        end
+
+        if pe - pi > 1 &&
+           pat[pi] == ':' then
+            if pe - (pi + 1) == key.len &&
+               pat[pi + 1..pe] == key then
+                return path[ri..re]
+            end
+        end
+
+        if pe >= pn &&
+           re >= rn then
+            break
+        end
+        pi = pe + 1
+        ri = re + 1
+    end
+    return ""
 end
 
 pub fun has_header(&req Request, key string) bool
-    let h Map<string> = req.headers
-    return map:has<string>(&h, key)
+    let r Result<string> = find_header_value(req.headers_raw, key)
+    return r.ok
 end
 
 pub fun header(&req Request, key string) Result<string>
-    let h Map<string> = req.headers
-    return map:try_get<string>(&h, key, "")
+    return find_header_value(req.headers_raw, key)
 end
 
-pub fun parse_request(move stream TcpStream, raw string) Result<Request>
-    let sep int64 = str:index_of(raw, "\r\n\r\n")
-    let head string = raw
-    let body string = ""
+/*
+ * Single-pass zero-copy HTTP/1.x parser.
+ * Finds `\r\n\r\n`, extracts method/path/query/body/headers_raw, and
+ * determines `keep_alive` in one linear scan over the request bytes.
+ */
+pub fun parse_request_fast(raw string) Result<Request>
+    let n int64 = raw.len
+    let i int64 = 0
 
-    if sep >= 0 then
-        head = raw[0..sep]
-        body = raw[sep + 4..raw.len]
+    let sp1 int64 = -1
+    let sp2 int64 = -1
+    let q_idx int64 = -1
+    while i < n do
+        let ch char = raw[i]
+        if ch == ' ' then
+            if sp1 < 0 then
+                sp1 = i
+            else if sp2 < 0 then
+                sp2 = i
+            end
+        else if ch == '?' &&
+                sp1 >= 0 &&
+                sp2 < 0 &&
+                q_idx < 0 then
+            q_idx = i
+        else if ch == '\r' ||
+                ch == '\n' then
+            break
+        end
+        i += 1
     end
 
-    let lines Vec<string> = str:split(head, "\r\n")
-    if lines.len == 0 then
-        stream:close()
-        return result:err<Request>(invalid_request(), "Empty request")
-    end
-
-    let first_line string = vec:get<string>(&lines, 0)
-    let parts Vec<string> = str:split(first_line, " ")
-    if parts.len < 2 then
-        stream:close()
+    if sp1 <= 0 ||
+       sp2 <= sp1 + 1 then
         return result:err<Request>(invalid_request(), "Bad request line")
     end
 
-    let method string = vec:get<string>(&parts, 0)
-    let target string = vec:get<string>(&parts, 1)
-    let path string = target
-    let query string = ""
-
-    let q_idx int64 = str:index_of(target, "?")
-    if q_idx >= 0 then
-        path = target[0..q_idx]
-        query = target[q_idx + 1..target.len]
+    let line_end int64 = i
+    let is_http10 bool = false
+    if line_end - sp2 >= 9 &&
+       raw[sp2 + 1..sp2 + 9] == "HTTP/1.0" then
+        is_http10 = true
     end
 
-    let headers Map<string> = map:new<string>()
-    for i in 1..lines.len do
-        let line string = vec:get<string>(&lines, i)
-        let colon int64 = str:index_of(line, ":")
+    let method string = raw[0..sp1]
+    let path_end int64 = sp2
+    let query string = ""
+    if q_idx >= 0 then
+        path_end = q_idx
+        query = raw[q_idx + 1..sp2]
+    end
+    let path string = raw[sp1 + 1..path_end]
 
-        if colon > 0 then
-            let key string = str:trim(line[0..colon])
-            let val string = str:trim(line[colon + 1..line.len])
-            
-            map:set<string>(mut headers, key, val)
+    if i < n &&
+       raw[i] == '\r' then
+        i += 1
+    end
+    if i < n &&
+       raw[i] == '\n' then
+        i += 1
+    end
+
+    let hdr_start int64 = i
+    let hdr_end int64 = -1
+    let keep_alive bool = !is_http10
+
+    while i < n do
+        if raw[i] == '\r' &&
+           i + 1 < n &&
+           raw[i + 1] == '\n' then
+            hdr_end = i
+            i += 2
+            break
+        end
+        if raw[i] == '\n' then
+            hdr_end = i
+            i += 1
+            break
+        end
+
+        let ls int64 = i
+        while i < n &&
+              raw[i] != '\r' &&
+              raw[i] != '\n' do
+            i += 1
+        end
+        let le int64 = i
+
+        /*
+         * Check `Connection:` header inline (only when line starts with `C`/`c`
+         * and length matches) so we avoid a separate `wants_keep_alive` scan.
+         */
+        if le - ls >= 16 &&
+           (raw[ls] == 'C' || raw[ls] == 'c') &&
+           (raw[ls + 1] == 'o' || raw[ls + 1] == 'O') &&
+           raw[ls + 10] == ':' then
+            let vs int64 = ls + 11
+            while vs < le &&
+                  (raw[vs] == ' ' || raw[vs] == '\t') do
+                vs += 1
+            end
+            if le - vs >= 5 &&
+               (raw[vs] == 'c' || raw[vs] == 'C') &&
+               raw[vs + 1..vs + 5] == "lose" then
+                keep_alive = false
+            else if is_http10 &&
+                    le - vs >= 10 &&
+                    (raw[vs] == 'k' || raw[vs] == 'K') then
+                keep_alive = true
+            end
+        end
+
+        if i < n &&
+           raw[i] == '\r' then
+            i += 1
+        end
+        if i < n &&
+           raw[i] == '\n' then
+            i += 1
         end
     end
 
-    return result:ok<Request>(
-        Request(
-            stream,
-            method,
-            path,
-            query,
-            body,
-            headers,
-            map:new<string>()
-        ))
+    if hdr_end < 0 then
+        return result:ok<Request>(Request(net:invalid_stream(), "", "", "", "", "", "", false, true))
+    end
+
+    let headers_raw string = ""
+    if hdr_start < hdr_end then
+        headers_raw = raw[hdr_start..hdr_end]
+    end
+    let body string = ""
+    if i < n then
+        body = raw[i..n]
+    end
+
+    return result:ok<Request>(Request(net:invalid_stream(), method, path, query, body, headers_raw, "", keep_alive, false))
+end
+
+pub fun parse_request(move stream TcpStream, raw string) Result<Request>
+    let r Result<Request> = parse_request_fast(raw)
+    if !r.ok then
+        stream:close()
+        return r
+    end
+    let req Request = r.val
+    req.stream = stream
+    return result:ok<Request>(req)
+end
+
+pub fun wants_keep_alive(raw string) bool
+    let r Result<Request> = parse_request_fast(raw)
+    if !r.ok then
+        return false
+    end
+    let req Request = r.val
+    let ka bool = req.keep_alive
+    req:close()
+    return ka
 end
 
 pub fun status_text(code int64) string
@@ -150,15 +342,126 @@ pub fun status_text(code int64) string
     end
 end
 
-pub fun send_response(&req Request, resp Response) Result<int64>
-    let st string = status_text(resp.status_code)
-    let raw string = "HTTP/1.1 |resp.status_code| |st|\r\nContent-Type: |resp.content_type|\r\nContent-Length: |resp.body.len|\r\nConnection: close\r\n\r\n|resp.body|"
-    let s TcpStream = req.stream
-
-    return net:send(&s, raw)
+fun write_int_buf(dst *char, pos int64, v int64) int64
+    unsafe
+        if v == 0 then
+            dst[pos] = '0'
+            return pos + 1
+        end
+        let n int64 = v
+        let neg bool = false
+        if n < 0 then
+            neg = true
+            n = -n
+        end
+        let tmp [24]char
+        let idx int64 = 0
+        while n > 0 do
+            let d int64 = n % 10
+            tmp[idx] = (48 + d) as char
+            idx += 1
+            n = n / 10
+        end
+        let out int64 = pos
+        if neg then
+            dst[out] = '-'
+            out += 1
+        end
+        for i in 0..idx do
+            dst[out + i] = tmp[idx - 1 - i]
+        end
+        return out + idx
+    end
 end
 
-pub fun close( move req Request)
+fun copy_into(dst *char, pos int64, s string) int64
+    if s.len <= 0 then
+        return pos
+    end
+    unsafe
+        memcpy((&dst[pos]) as *void, (s as *char) as *void, s.len)
+    end
+    return pos + s.len
+end
+
+/*
+ * Fast-path response serializer writing directly into a caller-supplied stack
+ * buffer (zero heap allocation, zero arena reset). Returns `len = -1` if the
+ * response exceeds `dst_cap`.
+ */
+pub fun pack_response_into(resp Response, keep_alive bool, dst *char, dst_cap int64) int64
+    let prefix string = ""
+    if resp.status_code == 200 &&
+       keep_alive then
+        prefix = "HTTP/1.1 200 OK\r\nContent-Type: "
+    else if resp.status_code == 401 &&
+            keep_alive then
+        prefix = "HTTP/1.1 401 Unauthorized\r\nContent-Type: "
+    else if resp.status_code == 404 &&
+            keep_alive then
+        prefix = "HTTP/1.1 404 Not Found\r\nContent-Type: "
+    end
+
+    let p4 string = "\r\nContent-Length: "
+    let p5 string = "\r\nConnection: close\r\n\r\n"
+    if keep_alive then
+        p5 = "\r\nConnection: keep-alive\r\n\r\n"
+    end
+
+    let est int64 = 128 + resp.content_type.len + resp.body.len
+    if est > dst_cap then
+        return -1
+    end
+
+    let off int64 = 0
+    if prefix.len > 0 then
+        off = copy_into(dst, off, prefix)
+    else
+        off = copy_into(dst, off, "HTTP/1.1 ")
+        off = write_int_buf(dst, off, resp.status_code)
+        off = copy_into(dst, off, " ")
+        off = copy_into(dst, off, status_text(resp.status_code))
+        off = copy_into(dst, off, "\r\nContent-Type: ")
+    end
+
+    off = copy_into(dst, off, resp.content_type)
+    off = copy_into(dst, off, p4)
+    off = write_int_buf(dst, off, resp.body.len)
+    off = copy_into(dst, off, p5)
+    off = copy_into(dst, off, resp.body)
+    return off
+end
+
+pub fun pack_response(resp Response, keep_alive bool, mut a Arena) ResponseBuf
+    let est int64 = 128 + resp.content_type.len + resp.body.len
+    let raw *void = a:alloc(est + 1)
+    if raw == null then
+        return ResponseBuf(null, 0)
+    end
+    unsafe
+        let dst *char = raw as *char
+        let len int64 = pack_response_into(resp, keep_alive, dst, est)
+        if len < 0 then
+            return ResponseBuf(null, 0)
+        end
+        dst[len] = 0 as char
+        return ResponseBuf(dst, len)
+    end
+end
+
+pub fun send_response(&req Request, resp Response, mut a Arena) Result<int64>
+    let buf ResponseBuf = pack_response(resp, false, mut a)
+    if buf.ptr == null then
+        return result:err<int64>(-1, "response exceeds arena capacity")
+    end
+    let s TcpStream = req.stream
+    unsafe
+        let full string = buf.ptr as string
+        return net:send(&s, full)
+    end
+end
+
+pub fun close(move req Request)
     let s TcpStream = req.stream
     s:close()
 end
