@@ -1,0 +1,164 @@
+import std:net
+import std:map
+import std:str
+
+@must_close
+pub struct Request
+    stream TcpStream
+    method string
+    path string
+    query string
+    body string
+    headers Map<string>
+    params Map<string>
+end
+
+pub struct Response
+    status_code int64
+    content_type string
+    body string
+    is_pass bool
+end
+
+@borrowed
+pub fun invalid_request() Request
+    return Request(
+        net:invalid_stream(),
+        "",
+        "",
+        "",
+        "",
+        map:new<string>(),
+        map:new<string>()
+    )
+end
+
+/* Response builders */
+pub fun pass() Response
+    return Response(0, "", "", true)
+end
+
+pub fun text(body string) Response
+    return Response(200, "text/plain; charset=utf-8", body, false)
+end
+                                                                                                                                            
+pub fun html(body string) Response
+    return Response(200, "text/html; charset=utf-8", body, false)
+end
+
+pub fun json(body string) Response
+    return Response(200, "application/json", body, false)
+end
+
+pub fun status(mut resp Response, code int64) Response
+    resp.status_code = code
+    return resp
+end 
+
+/* Request Helpers */
+pub fun param(&req Request, key string) string
+    let p Map<string> = req.params
+    return map:get_or<string>(&p, key, "")
+end
+
+pub fun has_header(&req Request, key string) bool
+    let h Map<string> = req.headers
+    return map:has<string>(&h, key)
+end
+
+pub fun header(&req Request, key string) Result<string>
+    let h Map<string> = req.headers
+    return map:try_get<string>(&h, key, "")
+end
+
+pub fun parse_request(move stream TcpStream, raw string) Result<Request>
+    let sep int64 = str:index_of(raw, "\r\n\r\n")
+    let head string = raw
+    let body string = ""
+
+    if sep >= 0 then
+        head = raw[0..sep]
+        body = raw[sep + 4..raw.len]
+    end
+
+    let lines Vec<string> = str:split(head, "\r\n")
+    if lines.len == 0 then
+        stream:close()
+        return result:err<Request>(invalid_request(), "Empty request")
+    end
+
+    let first_line string = vec:get<string>(&lines, 0)
+    let parts Vec<string> = str:split(first_line, " ")
+    if parts.len < 2 then
+        stream:close()
+        return result:err<Request>(invalid_request(), "Bad request line")
+    end
+
+    let method string = vec:get<string>(&parts, 0)
+    let target string = vec:get<string>(&parts, 1)
+    let path string = target
+    let query string = ""
+
+    let q_idx int64 = str:index_of(target, "?")
+    if q_idx >= 0 then
+        path = target[0..q_idx]
+        query = target[q_idx + 1..target.len]
+    end
+
+    let headers Map<string> = map:new<string>()
+    for i in 1..lines.len do
+        let line string = vec:get<string>(&lines, i)
+        let colon int64 = str:index_of(line, ":")
+
+        if colon > 0 then
+            let key string = str:trim(line[0..colon])
+            let val string = str:trim(line[colon + 1..line.len])
+            
+            map:set<string>(mut headers, key, val)
+        end
+    end
+
+    return result:ok<Request>(
+        Request(
+            stream,
+            method,
+            path,
+            query,
+            body,
+            headers,
+            map:new<string>()
+        ))
+end
+
+pub fun status_text(code int64) string
+    if code == 200 then
+        return "OK"
+    else if code == 201 then
+        return "Created"
+    else if code == 400 then
+        return "Bad Request"
+    else if code == 401 then
+        return "Unauthorized"
+    else if code == 403 then
+        return "Forbidden"
+    else if code == 404 then
+        return "Not Found"
+    else if code == 500 then
+        return "Internal Server Error"
+    else
+        return "Status Code: |code|"
+    end
+end
+
+pub fun send_response(&req Request, resp Response) Result<int64>
+    let st string = status_text(resp.status_code)
+    let raw string = "HTTP/1.1 |resp.status_code| |st|\r\nContent-Type: |resp.content_type|\r\nContent-Length: |resp.body.len|\r\nConnection: close\r\n\r\n|resp.body|"
+    let s TcpStream = req.stream
+
+    return net:send(&s, raw)
+end
+
+pub fun close( move req Request)
+    let s TcpStream = req.stream
+    s:close()
+end

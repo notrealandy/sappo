@@ -1,0 +1,31 @@
+import std:map
+import std:str
+import http
+
+pub fun match_and_fill(mut req Request, method string, pattern string) bool
+    if req.method != method then
+        return false
+    end
+
+    let pat_parts Vec<string> = str:split(pattern, "/")
+    let path_parts Vec<string> = str:split(req.path, "/")
+    if pat_parts.len != path_parts.len then
+        return false
+    end
+
+    let params Map<string> = map:new<string>()
+    for i in 0..pat_parts.len do
+        let pp string = vec:get<string>(&pat_parts, i)
+        let rp string = vec:get<string>(&path_parts, i)
+
+        if pp.len > 1 && pp[0] == ':' then
+            let name string = pp[1..pp.len]
+            map:set<string>(mut params, name, rp)
+        else if pp != rp then
+            return false
+        end
+    end
+
+    req.params = params
+    return true
+end

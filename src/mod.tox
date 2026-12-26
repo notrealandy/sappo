@@ -1,0 +1,25 @@
+import app
+import http
+
+/*
+ * Public API doorway for `@libs:sappo`.
+ */
+pub fun new() App
+  return app:new()
+end
+
+pub fun pass() Response
+  return http:pass()
+end
+
+pub fun text(body string) Response
+  return http:text(body)
+end
+
+pub fun html(body string) Response
+  return http:html(body)
+end
+
+pub fun json(body string) Response
+  return http:json(body)
+end

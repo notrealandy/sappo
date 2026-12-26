@@ -1,0 +1,117 @@
+import std:io
+import http
+import route
+import server
+
+pub struct Route
+    method string
+    pattern string
+    handler fun(&Request) Response
+end
+
+pub struct App
+    routes Vec<Route>
+    guards Vec<fun(&Request) Response>
+end
+
+pub fun new() App
+    return App(vec:new<Route>(), vec:new<fun(&Request) Response>())
+end
+
+pub fun guard(mut app App, fn fun(&Request) Response) App
+    let gs Vec<fun(&Request) Response> = app.guards
+
+    vec:push<fun(&Request) Response>(mut gs, fn)
+    app.guards = gs
+    
+    return app
+end
+
+pub fun add_route(mut app App, method string, pattern string, handler fun(&Request) Response) App
+    let rs Vec<Route> = app.routes
+
+    vec:push<Route>(mut rs, Route(method, pattern, handler))
+    app.routes = rs
+
+    return app
+end
+
+pub fun get(mut app App, pattern string, handler fun(&Request) Response) App
+    return add_route(mut app, "GET", pattern, handler)
+end
+
+pub fun post(mut app App, pattern string, handler fun(&Request) Response) App
+    return add_route(mut app, "POST", pattern, handler)
+end
+
+pub fun put(mut app App, pattern string, handler fun(&Request) Response) App
+    return add_route(mut app, "PUT", pattern, handler)
+end
+
+pub fun delete(mut app App, pattern string, handler fun(&Request) Response) App
+    return add_route(mut app, "DELETE", pattern, handler)
+end
+
+pub fun listen(mut app App, host string, port int64) Result<int64>
+    let srv_r Result<Server> = server:init(host, port)
+
+    if !srv_r.ok then
+        return result:err<int64>(1, srv_r.err)
+    end
+
+    let srv Server = srv_r.val
+    io:println("sappo listening on http://|srv.host|:|srv.port|")
+
+    while true do
+        let req_r Result<Request> = srv:next()
+
+        if !req_r.ok then
+            io:eprintln("request error: |req_r.err|")
+            continue
+        end
+
+    let req Request = req_r.val
+    let out Response = http:pass()
+
+    let guards Vec<fun(&Request) Response> = app.guards
+    for g in 0..guards.len do
+
+        let gfn fun(&Request) Response = vec:get<fun(&Request) Response>(&guards, g)
+        let gr Response = gfn(&req)
+
+        if !gr.is_pass then
+            out = gr
+            break
+        end
+    end
+
+    if out.is_pass then
+        let routes Vec<Route> = app.routes
+
+        for i in 0..routes.len do
+            let rt Route = vec:get<Route>(&routes, i)
+
+            if route:match_and_fill(mut req, rt.method, rt.pattern) then
+                let h fun(&Request) Response = rt.handler
+                out = h(&req)
+                break
+            end
+        end
+    end
+
+    if out.is_pass then
+        let nf Response = http:text("Not Found")
+        out = nf:status(404)
+    end
+
+    let sr Result<int64> = http:send_response(&req, out)
+    if !sr.ok then
+        io:eprintln("send error: |sr.err|")
+    end
+
+    req:close()
+    end
+
+    srv:close()
+    return result:ok<int64>(0)
+end
