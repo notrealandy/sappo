@@ -23,3 +23,11 @@ end
 pub fun json(body string) Response
   return http:json(body)
 end
+
+pub fun status(mut resp Response, code i64) Response
+  return http:status(mut resp, code)
+end
+
+pub fun workers(mut a App, n i64) App
+  return app:workers(mut a, n)
+end
