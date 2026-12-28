@@ -1,8 +1,11 @@
-import libc
-import std:arena
-import std:io
-import std:net
-import std:poll
+import (
+    libc
+    std:arena
+    std:io
+    std:net
+    std:poll
+    std:thread
+)
 import http
 import route
 import server
@@ -16,6 +19,15 @@ end
 pub struct App
     routes Vec<Route>
     guards Vec<fun(&Request) Response>
+    workers i64
+end
+
+struct WorkerJob
+    app App
+    host string
+    port i64
+    poller_fd i64
+    use_reuseport bool
 end
 
 /*
@@ -34,7 +46,23 @@ struct ConnSlot
 end
 
 pub fun new() App
-    return App(vec:new<Route>(), vec:new<fun(&Request) Response>())
+    return App(vec:new<Route>(), vec:new<fun(&Request) Response>(), 1)
+end
+
+/*
+ * Configure the number of independent `SO_REUSEPORT` worker threads.
+ * Passing `0` (or negative) automatically spawns one worker per CPU core.
+ */
+pub fun workers(mut app App, n i64) App
+    let count i64 = n
+    if count <= 0 then
+        count = thread:cpu_count()
+        if count < 1 then
+            count = 1
+        end
+    end
+    app.workers = count
+    return app
 end
 
 pub fun guard(mut app App, fn fun(&Request) Response) App
@@ -73,7 +101,9 @@ end
 
 fun ensure_slot(mut slots Vec<ConnSlot>, fd int64)
     while slots.len <= fd do
-        vec:push<ConnSlot>(mut slots, ConnSlot(false, null, 0, null, 0, 0, false))
+        unsafe
+            vec:push<ConnSlot>(mut slots, ConnSlot(false, null, 0, null, 0, 0, false))
+        end
     end
 end
 
@@ -86,15 +116,15 @@ fun close_slot(&poller Poller, fd int64, mut slot ConnSlot)
     if slot.read_buf != null then
         unsafe
             free(slot.read_buf as *void)
+            slot.read_buf = null
         end
-        slot.read_buf = null
     end
     slot.read_len = 0
     if slot.write_buf != null then
         unsafe
             free(slot.write_buf as *void)
+            slot.write_buf = null
         end
-        slot.write_buf = null
     end
     slot.write_len = 0
     slot.write_off = 0
@@ -134,38 +164,55 @@ fun dispatch_request(&app App, mut req Request) Response
     return out
 end
 
-pub fun listen(mut app App, host string, port int64) Result<int64>
-    let srv_r Result<Server> = server:init(host, port)
+fun listen_single(mut app App, host string, port int64, use_reuseport bool, print_banner bool, shared_poller Poller, is_worker_only bool) Result<int64>
+    let srv Server = server:invalid_server()
+    let ln_fd i64 = -1
+    let ln TcpListener = net:invalid_listener()
+    let poller Poller = shared_poller
 
-    if !srv_r.ok then
-        return result:err<int64>(1, srv_r.err)
+    if !is_worker_only then
+        let srv_r Result<Server>
+        if use_reuseport then
+            srv_r = server:init_reuseport(host, port)
+        else
+            srv_r = server:init(host, port)
+        end
+        match srv_r
+            ok(s) -> srv = s
+            err(e) -> return result:err<int64>(1, e)
+        end
+        ln = srv.listener
+        ln_fd = ln.fd
+        net:set_nonblocking(ln_fd, true)
+
+        let pol_r Result<Poller> = poll:new()
+        match pol_r
+            ok(p) -> poller = p
+            err(e) ->
+                srv:close()
+                return result:err<int64>(1, e)
+            end
+        end
+        poller:add(ln_fd, true, false)
     end
-
-    let srv Server = srv_r.val
-    let ln TcpListener = srv.listener
-    net:set_nonblocking(ln.fd, true)
-
-    let pol_r Result<Poller> = poll:new()
-    if !pol_r.ok then
-        srv:close()
-        return result:err<int64>(1, pol_r.err)
-    end
-
-    let poller Poller = pol_r.val
-    poller:add(ln.fd, true, false)
 
     let slots Vec<ConnSlot> = vec:new<ConnSlot>()
     let events Vec<PollEvent> = vec:new<PollEvent>()
     let scratch_arr [8192]char
     let resp_arr [8192]char
-    let scratch *char = null
-    let resp_stack *char = null
     unsafe
-        scratch = &scratch_arr[0]
-        resp_stack = &resp_arr[0]
+        let scratch *char = &scratch_arr[0]
+        let resp_stack *char = &resp_arr[0]
     end
 
-    io:println("sappo listening on http://|srv.host|:|srv.port| (kqueue/epoll + keep-alive)")
+    if print_banner then
+        let wc i64 = app.workers
+        if wc > 1 then
+            io:println("sappo listening on http://|srv.host|:|srv.port| (|wc| workers, kqueue/epoll + keep-alive)")
+        else
+            io:println("sappo listening on http://|srv.host|:|srv.port| (kqueue/epoll + keep-alive)")
+        end
+    end
 
     while true do
         let ready int64 = poller:wait(mut events, 1000)
@@ -176,7 +223,8 @@ pub fun listen(mut app App, host string, port int64) Result<int64>
         for ei in 0..ready do
             let ev PollEvent = vec:get<PollEvent>(&events, ei)
 
-            if ev.fd == ln.fd then
+            if ln_fd >= 0 &&
+               ev.fd == ln_fd then
                 while true do
                     let cfd int64 = net:accept_fd_nb(&ln)
                     if cfd < 0 then
@@ -184,15 +232,27 @@ pub fun listen(mut app App, host string, port int64) Result<int64>
                     end
                     net:set_nonblocking(cfd, true)
                     ensure_slot(mut slots, cfd)
-                    vec:set<ConnSlot>(mut slots, cfd, ConnSlot(true, null, 0, null, 0, 0, true))
+                    unsafe
+                        vec:set<ConnSlot>(mut slots, cfd, ConnSlot(true, null, 0, null, 0, 0, true))
+                    end
                     poller:add(cfd, true, false)
                 end
                 continue
             end
 
             let fd int64 = ev.fd
-            if fd < 0 ||
-               fd >= slots.len then
+            if fd < 0 then
+                continue
+            end
+            if is_worker_only then
+                ensure_slot(mut slots, fd)
+                let cur_s ConnSlot = vec:get<ConnSlot>(&slots, fd)
+                if !cur_s.active then
+                    unsafe
+                        vec:set<ConnSlot>(mut slots, fd, ConnSlot(true, null, 0, null, 0, 0, true))
+                    end
+                end
+            else if fd >= slots.len then
                 continue
             end
             let slot ConnSlot = vec:get<ConnSlot>(&slots, fd)
@@ -284,13 +344,17 @@ pub fun listen(mut app App, host string, port int64) Result<int64>
                     let raw string = rb as string
 
                     let req_r Result<Request> = http:parse_request_fast(raw)
-                    if !req_r.ok then
+                    let req Request = http:invalid_request()
+                    let req_ok bool = true
+                    match req_r
+                        ok(rq) -> req = rq
+                        err(e) -> req_ok = false
+                    end
+                    if !req_ok then
                         close_slot(&poller, fd, mut slot)
                         vec:set<ConnSlot>(mut slots, fd, slot)
                         continue
                     end
-
-                    let req Request = req_r.val
                     if req.incomplete then
                         req:close()
                         if !using_slot_buf then
@@ -376,6 +440,128 @@ pub fun listen(mut app App, host string, port int64) Result<int64>
         end
     end
 
-    srv:close()
+    if !is_worker_only then
+        srv:close()
+    end
     return result:ok<int64>(0)
+end
+
+fun worker_entry(job WorkerJob)
+    let app App = job.app
+    if job.use_reuseport then
+        let _r Result<int64> = listen_single(mut app, job.host, job.port, true, false, poll:invalid_poller(), false)
+    else
+        let wp Poller = Poller(job.poller_fd)
+        let _r Result<int64> = listen_single(mut app, job.host, job.port, false, false, wp, true)
+    end
+end
+
+pub fun listen(mut app App, host string, port int64) Result<int64>
+    let wc i64 = app.workers
+    if wc <= 1 then
+        return listen_single(mut app, host, port, false, true, poll:invalid_poller(), false)
+    end
+
+    /*
+     * On macOS, `SO_REUSEPORT` on loopback pins connections to a single socket,
+     * so use a dedicated acceptor thread handing accepted `cfd`s round-robin
+     * straight into each worker's `kqueue` fd via `poll:add_raw` (no `Poller`
+     * handle copy/auto-drop on the acceptor thread).
+     * On Linux, use `SO_REUSEPORT` so each worker runs its own `accept` + `epoll`.
+     */
+    if net:net_is_darwin() then
+        let srv_r Result<Server> = server:init(host, port)
+        let srv Server = server:invalid_server()
+        match srv_r
+            ok(s) -> srv = s
+            err(e) -> return result:err<int64>(1, e)
+        end
+        let ln TcpListener = srv.listener
+        net:set_nonblocking(ln.fd, true)
+
+        let wp_fds Vec<i64> = vec:new<i64>()
+        let threads Vec<Thread> = vec:new<Thread>()
+        for wi in 0..wc do
+            let pr Result<Poller> = poll:new()
+            let wfd i64 = -1
+            match pr
+                ok(p) -> wfd = p.fd
+                err(e) ->
+                    srv:close()
+                    return result:err<int64>(1, e)
+                end
+            end
+            vec:push<i64>(mut wp_fds, wfd)
+            let job WorkerJob = WorkerJob(app, host, port, wfd, false)
+            unsafe
+                let tr Result<Thread> = thread:run<WorkerJob>(worker_entry, job)
+                match tr
+                    ok(t) -> vec:push<Thread>(mut threads, t)
+                    err(e) -> io:eprintln("sappo worker spawn error: |e|")
+                end
+            end
+        end
+
+        let acc_r Result<Poller> = poll:new()
+        let acc_poller Poller = poll:invalid_poller()
+        match acc_r
+            ok(p) -> acc_poller = p
+            err(e) ->
+                srv:close()
+                return result:err<int64>(1, e)
+            end
+        end
+        acc_poller:add(ln.fd, true, false)
+
+        io:println("sappo listening on http://|srv.host|:|srv.port| (|wc| workers, kqueue round-robin + keep-alive)")
+
+        let acc_events Vec<PollEvent> = vec:new<PollEvent>()
+        let rr i64 = 0
+        while true do
+            let ready int64 = acc_poller:wait(mut acc_events, 1000)
+            if ready < 0 then
+                continue
+            end
+            for ei in 0..ready do
+                let ev PollEvent = vec:get<PollEvent>(&acc_events, ei)
+                if ev.fd == ln.fd then
+                    while true do
+                        let cfd int64 = net:accept_fd_nb(&ln)
+                        if cfd < 0 then
+                            break
+                        end
+                        net:set_nonblocking(cfd, true)
+                        let wfd i64 = vec:get<i64>(&wp_fds, rr)
+                        poll:add_raw(wfd, cfd, true, false)
+                        rr += 1
+                        if rr >= wc then
+                            rr = 0
+                        end
+                    end
+                end
+            end
+        end
+
+        srv:close()
+        return result:ok<int64>(0)
+    end
+
+    let threads Vec<Thread> = vec:new<Thread>()
+    for wi in 1..wc do
+        let job WorkerJob = WorkerJob(app, host, port, -1, true)
+        unsafe
+            let tr Result<Thread> = thread:run<WorkerJob>(worker_entry, job)
+            match tr
+                ok(t) -> vec:push<Thread>(mut threads, t)
+                err(e) -> io:eprintln("sappo worker spawn error: |e|")
+            end
+        end
+    end
+
+    let res Result<int64> = listen_single(mut app, host, port, true, true, poll:invalid_poller(), false)
+    for ti in 0..threads.len do
+        let t Thread = vec:get<Thread>(&threads, ti)
+        thread:join(move t)
+    end
+    return res
 end

@@ -302,24 +302,30 @@ end
 
 pub fun parse_request(move stream TcpStream, raw string) Result<Request>
     let r Result<Request> = parse_request_fast(raw)
-    if !r.ok then
-        stream:close()
-        return r
+    match r
+        ok(req) ->
+            req.stream = stream
+            return result:ok<Request>(req)
+        end
+        err(e) ->
+            stream:close()
+            return result:err<Request>(invalid_request(), e)
+        end
     end
-    let req Request = r.val
-    req.stream = stream
-    return result:ok<Request>(req)
+    return result:err<Request>(invalid_request(), "parse error")
 end
 
 pub fun wants_keep_alive(raw string) bool
     let r Result<Request> = parse_request_fast(raw)
-    if !r.ok then
-        return false
+    match r
+        ok(req) ->
+            let ka bool = req.keep_alive
+            req:close()
+            return ka
+        end
+        err(e) -> return false
     end
-    let req Request = r.val
-    let ka bool = req.keep_alive
-    req:close()
-    return ka
+    return false
 end
 
 pub fun status_text(code int64) string
@@ -436,7 +442,9 @@ pub fun pack_response(resp Response, keep_alive bool, mut a Arena) ResponseBuf
     let est int64 = 128 + resp.content_type.len + resp.body.len
     let raw *void = a:alloc(est + 1)
     if raw == null then
-        return ResponseBuf(null, 0)
+        unsafe
+            return ResponseBuf(null, 0)
+        end
     end
     unsafe
         let dst *char = raw as *char

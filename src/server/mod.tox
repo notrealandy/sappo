@@ -14,36 +14,43 @@ end
 
 pub fun init(host string, port int64) Result<Server>
     let r Result<TcpListener> = net:listen(host, port)
-
-    if !r.ok then
-        return result:err<Server>(invalid_server(), r.err)
+    match r
+        ok(ln) -> return result:ok<Server>(Server(ln, host, port))
+        err(e) -> return result:err<Server>(invalid_server(), e)
     end
+end
 
-    return result:ok<Server>(Server(r.val, host, port))
+pub fun init_reuseport(host string, port int64) Result<Server>
+    let r Result<TcpListener> = net:listen_reuseport(host, port)
+    match r
+        ok(ln) -> return result:ok<Server>(Server(ln, host, port))
+        err(e) -> return result:err<Server>(invalid_server(), e)
+    end
 end
 
 pub fun next(&srv Server, mut a Arena) Result<Request>
     let ln TcpListener = srv.listener
     let conn_r Result<TcpStream> = ln:accept()
-
-    if !conn_r.ok then
-        return result:err<Request>(http:invalid_request(), conn_r.err)
+    match conn_r
+        ok(stream) ->
+            let raw_r Result<string> = stream:recv_into(mut a, 8192)
+            match raw_r
+                ok(raw) ->
+                    if raw.len == 0 then
+                        stream:close()
+                        return result:err<Request>(http:invalid_request(), "eof")
+                    end
+                    return http:parse_request(move stream, raw)
+                end
+                err(e) ->
+                    stream:close()
+                    return result:err<Request>(http:invalid_request(), e)
+                end
+            end
+        end
+        err(e) -> return result:err<Request>(http:invalid_request(), e)
     end
-
-    let stream TcpStream = conn_r.val
-    let raw_r Result<string> = stream:recv_into(mut a, 8192)
-
-    if !raw_r.ok then
-        stream:close()
-        return result:err<Request>(http:invalid_request(), raw_r.err)
-    end
-
-    if raw_r.val.len == 0 then
-        stream:close()
-        return result:err<Request>(http:invalid_request(), "eof")
-    end
-
-    return http:parse_request(move stream, raw_r.val)
+    return result:err<Request>(http:invalid_request(), "accept failed")
 end
 
 pub fun close(move srv Server)
